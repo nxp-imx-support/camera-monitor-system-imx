@@ -2032,9 +2032,14 @@ void EglPreview::submitDetectionJob(int fd, libcamera::Span<uint8_t> span,
         return;
     }
 
-    auto it = buffers_.find(last_buffer_);
+    // Look up the buffer by y_fd matching the fd passed for this camera,
+    // not last_buffer_ which always points to camera 1.
+    auto it = std::find_if(buffers_.begin(), buffers_.end(),
+        [fd](const std::pair<libcamera::FrameBuffer* const, Buffer>& e) {
+            return e.second.y_fd == fd;
+        });
     if (it == buffers_.end()) {
-        std::cerr << "[EGL] FrameBuffer not found in buffers_ map" << std::endl;
+        std::cerr << "[EGL] FrameBuffer not found for y_fd=" << fd << std::endl;
         releaseBuffer(buffer_index);
         return;
     }
