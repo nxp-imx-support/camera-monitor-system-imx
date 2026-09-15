@@ -536,7 +536,9 @@ void EglPreview::findCrtc()
 	if(egl_surface_ == EGL_NO_SURFACE) {
 		printf("failed to create EGL window surface, error: 0x%x\n", eglGetError());
 	}
-	
+	// Sync EGL buffer swaps to vsync to avoid tearing.
+	eglSwapInterval(egl_display_, 1);
+
 	free(configs);
 	
 	printf("setup egl i think\n");
@@ -1381,6 +1383,13 @@ void EglPreview::freeDRMBuffer(int index)
 static int frame_cnt = 0;
 static struct timeval start_time_;
 static struct timeval last_time_;
+// Hold the previous frame's GBM BO until the next flip completes.
+// After a blocking DRM commit returns the display has started scanning the
+// new BO; the OLD BO (prev_bo) is now safe to release because the display
+// has moved away from it.  Releasing the current BO immediately would hand
+// back a buffer that is still being scanned out.
+static struct gbm_bo *prev_bo_dual   = nullptr;
+static struct gbm_bo *prev_bo_single = nullptr;
 
 void EglPreview::ShowBuffer(libcamera::FrameBuffer* buffer, 
                            libcamera::Span<uint8_t> span, 
@@ -1614,31 +1623,11 @@ void EglPreview::ShowBuffer(libcamera::FrameBuffer* buffer,
     try {
         addChangedProperties(req, fb_id);
 
-        const int max_retry = 5;
-        int retry = 0;
-        int commit_result = -1;
-
-        while (retry < max_retry) {
-            commit_result = drmModeAtomicCommit(drmfd_, req,
-                                                DRM_MODE_ATOMIC_NONBLOCK,
-                                                nullptr);
-            if (commit_result == 0) {
-                break;
-            } else if (errno == EBUSY) {
-                usleep(100 * (1 << retry));
-                retry++;
-            } else {
-                std::cerr << "drmModeAtomicCommit failed: " << strerror(errno) << std::endl;
-                break;
-            }
-        }
-
-        if (retry > 0 && retry < max_retry) {
-            static int retry_count = 0;
-            if (++retry_count % 100 == 0) {
-                std::cout << "EGL: DRM commit retried " << retry << " times (total: " 
-                          << retry_count << ")" << std::endl;
-            }
+        // Use blocking commit (flags=0): wait for vblank before returning so that
+        // the BO released below is no longer being scanned out by the display.
+        int commit_result = drmModeAtomicCommit(drmfd_, req, 0, nullptr);
+        if (commit_result != 0) {
+            std::cerr << "drmModeAtomicCommit failed: " << strerror(errno) << std::endl;
         }
     } catch (...) {
         drmModeAtomicFree(req);
@@ -1647,7 +1636,12 @@ void EglPreview::ShowBuffer(libcamera::FrameBuffer* buffer,
 
     drmModeAtomicFree(req);
 
-    gbm_surface_release_buffer(gbm_surface, bo);
+    // Release the PREVIOUS frame's BO now that the blocking flip has completed
+    // and the display has moved on to the current BO.
+    if (prev_bo_single) {
+        gbm_surface_release_buffer(gbm_surface, prev_bo_single);
+    }
+    prev_bo_single = bo;
 
     if (frame_cnt % 300 == 0) {
         gettimeofday(&start_time_, NULL);
@@ -1827,22 +1821,35 @@ void EglPreview::ShowBufferDual(libcamera::FrameBuffer* buffer1,
         }
     }
 
-    static uint32_t composite_fb = 0;
-    if (composite_fb == 0) {
+    // Create a per-BO DRM framebuffer. The original static composite_fb always
+    // pointed to the first GBM BO's memory while the GPU rendered into a
+    // different BO each frame, causing the display to scan out a buffer that
+    // was being overwritten and producing visible tearing/corruption.
+    uint32_t composite_fb = 0;
+    uint32_t *composite_fb_ptr = (uint32_t *)gbm_bo_get_user_data(bo);
+    if (composite_fb_ptr) {
+        composite_fb = *composite_fb_ptr;
+    } else {
         uint32_t handle = gbm_bo_get_handle(bo).u32;
         uint32_t stride = gbm_bo_get_stride(bo);
         uint32_t format = gbm_bo_get_format(bo);
-        
+
         uint32_t handles[4] = {handle, 0, 0, 0};
         uint32_t strides[4] = {stride, 0, 0, 0};
         uint32_t offsets[4] = {0, 0, 0, 0};
-        
+
         if (drmModeAddFB2(drmfd_, width_, height_, format,
                          handles, strides, offsets, &composite_fb, 0)) {
             throw std::runtime_error("drmModeAddFB2 failed for composite");
         }
-        
-        std::cout << " Created composite framebuffer: " << composite_fb 
+
+        composite_fb_ptr = new uint32_t(composite_fb);
+        gbm_bo_set_user_data(bo, composite_fb_ptr,
+            [](struct gbm_bo *, void *data) {
+                delete (uint32_t *)data;
+            });
+
+        std::cout << " Created composite framebuffer: " << composite_fb
                   << " (" << width_ << "x" << height_ << ")" << std::endl;
     }
 
@@ -1857,22 +1864,12 @@ void EglPreview::ShowBufferDual(libcamera::FrameBuffer* buffer1,
     try {
         addChangedProperties(req, composite_fb);
 
-        const int max_retry = 5;
-        int retry = 0;
-
-        while (retry < max_retry) {
-            int ret = drmModeAtomicCommit(drmfd_, req,
-                                          DRM_MODE_ATOMIC_NONBLOCK,
-                                          nullptr);
-            if (ret == 0) {
-                break;
-            } else if (errno == EBUSY) {
-                usleep(100 * (1 << retry));
-                retry++;
-            } else {
-                std::cerr << "drmModeAtomicCommit failed: " << strerror(errno) << std::endl;
-                break;
-            }
+        // Use blocking commit (flags=0): wait for vblank before returning so that
+        // gbm_surface_release_buffer below does not recycle a BO still being
+        // scanned out by the display, which would cause tearing.
+        int ret = drmModeAtomicCommit(drmfd_, req, 0, nullptr);
+        if (ret != 0) {
+            std::cerr << "drmModeAtomicCommit failed: " << strerror(errno) << std::endl;
         }
     } catch (...) {
         drmModeAtomicFree(req);
@@ -1881,7 +1878,14 @@ void EglPreview::ShowBufferDual(libcamera::FrameBuffer* buffer1,
 
     drmModeAtomicFree(req);
 
-    gbm_surface_release_buffer(gbm_surface, bo);
+    // Release the PREVIOUS frame's BO now that the blocking flip has
+    // completed and the display has moved on to the current BO.
+    // Releasing the current BO immediately would return it to GBM while
+    // the display is still scanning it out, causing tearing.
+    if (prev_bo_dual) {
+        gbm_surface_release_buffer(gbm_surface, prev_bo_dual);
+    }
+    prev_bo_dual = bo;
 
     if (frame_cnt % 300 == 0) {
         long diff = (start_time_.tv_sec - last_time_.tv_sec) * 1000 + 
