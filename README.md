@@ -1,11 +1,10 @@
-# i.MX95 CMS Demo
+# NXP Application Code Hub
+[<img src="https://mcuxpresso.nxp.com/static/icon/nxp-logo-color.svg" width="100"/>](https://www.nxp.com)
+
+## i.MX95 Camera Monitoring System Demo
 <!----- Boards ----->
 [![License badge](https://img.shields.io/badge/License-BSD_2_Clause-red)](https://spdx.org/licenses/BSD-2-Clause.html) [![Board badge](https://img.shields.io/badge/Board-i.MX_95-blue)](https://www.nxp.com/products/processors-and-microcontrollers/arm-processors/i-mx-applications-processors/i-mx-9-processors/i-mx-95-applications-processor-family-high-performance-safety-enabled-platform-with-eiq-neutron-npu:iMX95)
 ![Language badge](https://img.shields.io/badge/Language-C++-yellow) ![Category badge](https://img.shields.io/badge/Category-Multimedia-green)
-
-This is a suite of libcamera-based camera applications optimized for NXP platforms. This implementation demonstrates a Camera Monitoring System (CMS) on the NXP i.MX95 EVK with dual-camera support, ultra-low latency display, and advanced lens contamination detection.
-
-## 1. Background: What is a Camera Monitoring System (CMS)?
 
 A Camera Monitoring System (CMS) is an advanced automotive technology that replaces traditional side-view and rear-view mirrors with high-resolution cameras and in-vehicle displays. CMS offers several advantages over conventional mirrors:
 - Expanded Field of View: Reduces blind spots and improves scene coverage.
@@ -14,8 +13,22 @@ A Camera Monitoring System (CMS) is an advanced automotive technology that repla
 - Advanced Features: Supports object detection, lane departure warnings, and contamination detection.
 - Compact Design: Reduces vehicle width and improves maneuverability.
 
+This is a suite of libcamera-based camera applications optimized for NXP platforms. This implementation demonstrates a Camera Monitoring System (CMS) on the NXP i.MX95 EVK with dual-camera support, ultra-low latency display, and advanced lens contamination detection.
 
-## 2. CMS Demo Overview
+## Table of Contents
+1. [Software](#step1)
+2. [Hardware](#step2)
+3. [Setup](#step3)
+4. [Results](#step4)
+5. [FAQs](#step5) 
+6. [Support](#step6)
+7. [Release Notes](#step7)
+
+## 1. Software<a name="step1"></a>
+
+Information         | Value
+---                 | ---
+i.MX BSP  			| [LF-6.18.2-1.0.0](https://www.nxp.com/design/design-center/software/embedded-software/i-mx-software/embedded-linux-for-i-mx-applications-processors:IMXLINUX?tab=Documentation_Tab)
 
 The CMS demo, built on the NXP i.MX95 EVK, delivers real-time vision performance with dual OS08A20 cameras capturing 1080p at 60 fps. The cameras are frame-synchronized and each drives its own display, achieving an ultra-low latency of just 50–60 ms from capture to output.
 
@@ -36,12 +49,36 @@ The CMS demo, built on the NXP i.MX95 EVK, delivers real-time vision performance
 | **Image Processing** | G2D Hardware |
 | **Zero-Copy DMA Buffer** | ISP/GPU/DPU/VPU |
 
+### System Architect:
+ 
+  ![test](images/CMS_system_architect.jpg)
+
+  ![test](images/Block_Diagram.jpg)
+
+>**NOTE:** FFmpeg is used for MP4 video encoding; it is optional and can be removed.
+
 Unified DMA buffer shared across ISP/GPU/DPU/VPU — no memcpy, no format conversion. Optimize hardware performance to its fullest potential.
 
   ![test](images/Unified_DMA_buffer.jpg)
 
+### Lens Contamination Detection (Dirty Detection)
 
-## 3. Hardware Requirements
+The dirty detection system uses OpenCL-accelerated image processing to identify lens contamination (dirt, dust, water droplets, etc.) in real-time. It employs a multi-stage filtering pipeline to distinguish actual contamination from normal scene elements like walls, ceilings, or shadows.
+It divides the image into 64x64 pixel grids, and compute per-grid metrics:
+- Contrast: Difference between the brightest and darkest pixels in the grid.
+- Gradient: Average edge strength.
+- Brightness: Average Y value.
+
+  ![test](images/image_grids.jpg)
+
+#### Temporal Stability Tracking
+
+The temporal stability filter uses a sophisticated region matching algorithm:
+
+  ![test](images/Spatial_Temporal_Filter.jpg)
+
+
+## 2. Hardware<a name="step2"></a>
 
 | Board Name | Quantity | Descriptions |
 |------------|----------|--------------|
@@ -52,48 +89,7 @@ Unified DMA buffer shared across ISP/GPU/DPU/VPU — no memcpy, no format conver
 
 **Note:** For dual display output, you can use either LVDS or MIPI DSI interfaces, or a combination of both, depending on your display configuration.
 
-## 4. Software Overview
-
-Information         | Value
----                 | ---
-i.MX BSP  			| [LF-6.18.2-1.0.0](https://www.nxp.com/design/design-center/software/embedded-software/i-mx-software/embedded-linux-for-i-mx-applications-processors:IMXLINUX?tab=Documentation_Tab)
-
-
-### System Architect:
- 
-  ![test](images/CMS_system_architect.jpg)
-
-  ![test](images/Block_Diagram.jpg)
-
->**NOTE:** FFmpeg is used for MP4 video encoding; it is optional and can be removed.
-
-### Optional Dependencies for MP4 Video Encoding
-
-**Important**: The following FFmpeg libraries may **NOT be included** in the default Yocto release:
-
-- libavcodec.so.*
-- libavformat.so.*
-- libavutil.so.*
-- libswresample.so.*
-
-#### Option 1: Deploy FFmpeg Libraries from Yocto SDK (Recommended)
-
-If you have the Yocto SDK installed, copy the libraries to your target board:
-
-**Example:**
-```bash
-scp ${SDK_PATH}/sysroots/armv8a-poky-linux/usr/lib/libavformat.so* root@ip_address:/usr/lib/
-```
-
-#### Option 2: Build Without MP4 Support (Raw H.264 Only)
-
-If you only need raw H.264 output and want to avoid FFmpeg dependencies, you can disable MP4 muxing in preview/CMakeLists.txt.
-
-#### Option 3: Build FFmpeg in Yocto Image
-
-
-## 5. Build Instructions
-
+## 3. Setup<a name="step3"></a>
 ### Install Dependencies
 
 ```bash
@@ -139,7 +135,29 @@ The default buffer count is 8. Reduce it to 4 by modifying:
 vi /usr/share/libcamera/pipeline/nxp/neo/config.yaml
 ```
 
-## 6. Usage
+### Optional Dependencies for MP4 Video Encoding
+
+**Important**: The following FFmpeg libraries may **NOT be included** in the default Yocto release:
+
+- libavcodec.so.*
+- libavformat.so.*
+- libavutil.so.*
+- libswresample.so.*
+
+#### Option 1: Deploy FFmpeg Libraries from Yocto SDK (Recommended)
+
+If you have the Yocto SDK installed, copy the libraries to your target board:
+
+**Example:**
+```bash
+scp ${SDK_PATH}/sysroots/armv8a-poky-linux/usr/lib/libavformat.so* root@ip_address:/usr/lib/
+```
+
+#### Option 2: Build Without MP4 Support (Raw H.264 Only)
+
+If you only need raw H.264 output and want to avoid FFmpeg dependencies, you can disable MP4 muxing in preview/CMakeLists.txt.
+
+#### Option 3: Build FFmpeg in Yocto Image
 
 ### Basic Single Camera Mode
 
@@ -192,34 +210,13 @@ Other Options:
   --help                     Display this help message
 ```
 
-## 7. Lens Contamination Detection (Dirty Detection)
-
-### Overview
-
-The dirty detection system uses OpenCL-accelerated image processing to identify lens contamination (dirt, dust, water droplets, etc.) in real-time. It employs a multi-stage filtering pipeline to distinguish actual contamination from normal scene elements like walls, ceilings, or shadows.
-It divides the image into 64x64 pixel grids, and compute per-grid metrics:
-- Contrast: Difference between the brightest and darkest pixels in the grid.
-- Gradient: Average edge strength.
-- Brightness: Average Y value.
-
-  ![test](images/image_grids.jpg)
-
-### Temporal Stability Tracking
-
-The temporal stability filter uses a sophisticated region matching algorithm:
-
-  ![test](images/Spatial_Temporal_Filter.jpg)
-
-## 8. Results
-
-### Demo Output
+## 4. Results<a name="step4"></a>
 
 The following image shows the CMS demo running in dual-camera mode with DRM preview:
 
 ![CMS Demo Result](images/Drm_result.jpg)
 
-
-## 9. Troubleshooting
+## 5. FAQs<a name="step5"></a>
 
 ### FFmpeg Library Not Found
 
@@ -230,8 +227,6 @@ The following image shows the CMS demo running in dual-camera mode with DRM prev
 
 **Solution:**
 1. Copy libraries from Yocto SDK (see "Deploy FFmpeg Libraries" above)
-
-## 10. Known Issues
 
 ### Frame synchronization
 The sensor driver was modified to enable dual camera frame synchronization.
@@ -264,7 +259,35 @@ Additionally, the J2 pin 2 of both camera modules must be connected together.
 
 ![Frame_synchronized_2](images/frame_synchronized_2.jpg)
 
-## 11. Release Notes
+## 6. Support<a name="step6"></a>
+
+#### Project Metadata
+
+<!----- Boards ----->
+[![Board badge](https://img.shields.io/badge/Board-IMX95LPD5EVK&ndash;19-blue)]()
+[![Board badge](https://img.shields.io/badge/Board-IMX95LP4XEVK&ndash;15-blue)]()
+[![Board badge](https://img.shields.io/badge/Board-IMX952&ndash;EVK-blue)]()
+
+<!----- Categories ----->
+[![Category badge](https://img.shields.io/badge/Category-GRAPHICS-yellowgreen)](https://mcuxpresso.nxp.com/appcodehub?category=graphics)
+[![Category badge](https://img.shields.io/badge/Category-VISION-yellowgreen)](https://mcuxpresso.nxp.com/appcodehub?category=vision)
+
+<!----- Peripherals ----->
+[![Peripheral badge](https://img.shields.io/badge/Peripheral-VIDEO-yellow)](https://mcuxpresso.nxp.com/appcodehub?peripheral=video)
+
+<!----- Toolchains ----->
+[![Toolchain badge](https://img.shields.io/badge/Toolchain-GCC-orange)](https://mcuxpresso.nxp.com/appcodehub?toolchain=gcc)
+
+Questions regarding the content/correctness of this example can be entered as Issues within this GitHub repository.
+
+>**Note**: For more general technical questions regarding NXP Microcontrollers and the difference in expected functionality, enter your questions on the [NXP Community Forum](https://community.nxp.com/)
+
+[![Follow us on Youtube](https://img.shields.io/badge/Youtube-Follow%20us%20on%20Youtube-red.svg)](https://www.youtube.com/NXP_Semiconductors)
+[![Follow us on LinkedIn](https://img.shields.io/badge/LinkedIn-Follow%20us%20on%20LinkedIn-blue.svg)](https://www.linkedin.com/company/nxp-semiconductors)
+[![Follow us on Facebook](https://img.shields.io/badge/Facebook-Follow%20us%20on%20Facebook-blue.svg)](https://www.facebook.com/nxpsemi/)
+[![Follow us on Twitter](https://img.shields.io/badge/X-Follow%20us%20on%20X-black.svg)](https://x.com/NXP)
+
+## 7. Release Notes<a name="step7"></a>
 
 Version | Description                         | Date                           | tag
 ---     | ---                                 | ---                            | --- 
