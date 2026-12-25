@@ -1,9 +1,9 @@
-# i.MX95 CMS Demo
+# i.MX95 / i.MX952 CMS Demo
 <!----- Boards ----->
 [![License badge](https://img.shields.io/badge/License-BSD_2_Clause-red)](https://spdx.org/licenses/BSD-2-Clause.html) [![Board badge](https://img.shields.io/badge/Board-i.MX_95-blue)](https://www.nxp.com/products/processors-and-microcontrollers/arm-processors/i-mx-applications-processors/i-mx-9-processors/i-mx-95-applications-processor-family-high-performance-safety-enabled-platform-with-eiq-neutron-npu:iMX95)
 ![Language badge](https://img.shields.io/badge/Language-C++-yellow) ![Category badge](https://img.shields.io/badge/Category-Multimedia-green)
 
-This is a suite of libcamera-based camera applications optimized for NXP platforms. This implementation demonstrates a Camera Monitoring System (CMS) on the NXP i.MX95 EVK with dual-camera support, ultra-low latency display, and advanced lens contamination detection.
+This is a suite of libcamera-based camera applications optimized for NXP platforms. This implementation demonstrates a Camera Monitoring System (CMS) on the NXP i.MX95 and i.MX952 EVKs with dual-camera support, ultra-low latency display, and advanced lens contamination detection.
 
 ## 1. Background: What is a Camera Monitoring System (CMS)?
 
@@ -18,6 +18,8 @@ A Camera Monitoring System (CMS) is an advanced automotive technology that repla
 ## 2. CMS Demo Overview
 
 The CMS demo, built on the NXP i.MX95 EVK, delivers real-time vision performance with dual OS08A20 cameras capturing 1080p at 60 fps. The cameras are frame-synchronized and each drives its own display, achieving an ultra-low latency of just 50–60 ms from capture to output.
+
+The demo also supports the i.MX952 EVK. See the device tree selection below for the i.MX952 EVK setup. The performance figures above describe the i.MX95 EVK configuration; i.MX952 performance must be evaluated on the target setup.
 
 ### Key Features
 
@@ -46,6 +48,7 @@ Unified DMA buffer shared across ISP/GPU/DPU/VPU — no memcpy, no format conver
 | Board Name | Quantity | Descriptions |
 |------------|----------|--------------|
 | [IMX95LPD5EVK-19](https://www.nxp.com/design/design-center/development-boards-and-designs/IMX95LPD5EVK-19) | 1 | i.MX95 19x19 EVK evaluation board |
+| i.MX952 EVK | 1 | Alternative evaluation board for the i.MX952 setup |
 | [IMX-OS08A20](https://www.nxp.com/part/IMX-OS08A20) | 2 | OS08A20 camera module |
 | [IMX-LVDS-HDMI](https://www.nxp.com/part/IMX-LVDS-HDMI) | 1 or 2 | If HDMI monitor is connected through LVDS interface |
 | [IMX-MIPI-HDMI](https://www.nxp.com/part/IMX-MIPI-HDMI) | 1 or 2 | If HDMI monitor is connected through MIPI DSI interface |
@@ -56,7 +59,51 @@ Unified DMA buffer shared across ISP/GPU/DPU/VPU — no memcpy, no format conver
 
 Information         | Value
 ---                 | ---
-i.MX BSP  			| [LF-6.18.2-1.0.0](https://www.nxp.com/design/design-center/software/embedded-software/i-mx-software/embedded-linux-for-i-mx-applications-processors:IMXLINUX?tab=Documentation_Tab)
+i.MX BSP  			| [6.18.54](https://www.nxp.com/design/design-center/software/embedded-software/i-mx-software/embedded-linux-for-i-mx-applications-processors:IMXLINUX?tab=Documentation_Tab)
+
+### EVK Device Tree Selection
+
+> **NOTE:** Other platforms, such as i.MX95 FRDM and i.MX952 FRDM, can also run this demo using a board-specific DTB that enables two cameras and two displays. The EVK DTBs below are examples; use the corresponding DTB for your board. The platform-specific object detection limitations documented below still apply.
+
+#### i.MX952 EVK
+
+For the i.MX952 EVK example with dual OS08A20 cameras and LVDS0 display output through the IT6263 bridge, select the following device tree in the board's boot configuration:
+
+```text
+imx952-evk-it6263-lvds0-os08a20-dual.dtb
+```
+
+Use the DTB provided with the matching BSP 6.18.54 image and reboot the board after updating the boot configuration.
+
+#### i.MX952 EVK Dual Display Configuration
+
+For two displays and dual OS08A20 cameras on the i.MX952 EVK, generate a combined DTB by applying both camera overlays to the dual-display base DTB:
+
+```bash
+cd /run/media/boot-mmcblk1p1
+/usr/bin/fdtoverlay \
+  -o imx952-evk-two-os08a20-isp-it6263-lvds-two-disp.dtb \
+  -i imx952-evk-it6263-lvds-two-disp.dtb \
+  imx952-evk-os08a20-csi0-2lanes.dtbo \
+  imx952-evk-os08a20-csi1-2lanes.dtbo
+```
+
+Ensure the base DTB and both overlays are present and come from the matching BSP. After the command succeeds, select `imx952-evk-two-os08a20-isp-it6263-lvds-two-disp.dtb` in the board's boot configuration and reboot.
+
+#### i.MX95 19x19 EVK Dual Display Configuration
+
+For two displays and dual OS08A20 cameras on the i.MX95 19x19 EVK, apply the i.MX95 camera overlays to the i.MX95 dual-display base DTB:
+
+```bash
+cd /run/media/boot-mmcblk1p1
+/usr/bin/fdtoverlay \
+  -o imx952-evk-two-os08a20-isp-it6263-lvds-two-disp.dtb \
+  -i imx95-19x19-evk-it6263-lvds-two-disp.dtb \
+  imx95-19x19-evk-os08a20.dtbo \
+  imx95-19x19-evk-os08a20-combo.dtbo
+```
+
+The output filename above follows the example naming. Despite its `imx952` prefix, this generated DTB targets the i.MX95 19x19 EVK, not the i.MX952 EVK. After the command succeeds, select this generated file in the i.MX95 board's boot configuration and reboot. Use the base DTB and overlays from the matching BSP.
 
 
 ### System Architect:
@@ -115,7 +162,7 @@ make -j$(nproc)
 ```
 ### Deploy and Execute the Binaries
 
-Copy the required binaries to the target i.MX95 EVK:
+Copy the required binaries to the target i.MX95 or i.MX952 EVK:
 
 ```bash
 scp libcamera_CMS          root@ip_addr:/root/
@@ -128,7 +175,7 @@ Set up the environment and execute the application:
 
 ```bash
 export LIBCAMERA_PIPELINES_MATCH_LIST='nxp/neo,imx8-isi,uvc'
-systemctl stop weston*
+systemctl stop 'weston*'
 ./libcamera_CMS -n 2 -p 0 -d 0
 ```
 
@@ -144,6 +191,7 @@ vi /usr/share/libcamera/pipeline/nxp/neo/config.yaml
 ### Basic Single Camera Mode
 
 ```bash
+systemctl stop 'weston*'
 ./libcamera_CMS -n 1 -p 0 -d 0
 ```
 
@@ -152,6 +200,7 @@ This runs with one camera using EGL preview, no object detection.
 ### Dual Camera CMS Mode
 
 ```bash
+systemctl stop 'weston*'
 ./libcamera_CMS -n 2 -p 0 -d 0
 ```
 
@@ -159,13 +208,20 @@ This runs with two synchronized cameras using EGL preview.
 
 ### With Object Detection
 
+**Note:** In this CMS demo release, object detection on the i.MX952 EVK is supported only on the CPU (`-d 1`). NPU-based object detection (`-d 2`) is not supported on i.MX952.
+
 ```bash
 # CPU-based detection
+systemctl stop 'weston*'
 ./libcamera_CMS -n 2 -p 1 -d 1
 
-# NPU-based detection (faster)
+# NPU-based detection on i.MX95 EVK
+systemctl stop 'weston*'
+export NEUTRON_ENABLE_ZERO_COPY=0
 ./libcamera_CMS -n 2 -p 1 -d 2
 ```
+
+**Important:** Disable Neutron zero-copy by setting `NEUTRON_ENABLE_ZERO_COPY=0` before launching NPU-based detection on the i.MX95 EVK. In the tested setup, enabling zero-copy (`NEUTRON_ENABLE_ZERO_COPY=1`) caused inference to complete successfully but return no detected objects.
 
 ### Command Line Arguments
 
@@ -268,6 +324,7 @@ Additionally, the J2 pin 2 of both camera modules must be connected together.
 
 Version | Description                         | Date                           | tag
 ---     | ---                                 | ---                            | --- 
+1.1.0   | Add i.MX952 EVK support and update BSP to 6.18.54 | December 2026       | cms_v1.1.0
 1.0.0   | Initial release                     | June 2026                      | cms_v1.0.0
 
 
@@ -299,7 +356,7 @@ Special thanks to:
 
 ---
 
-**Last Updated:** June 2026  
-**Version:** 1.0.0  
+**Last Updated:** December 2026  
+**Version:** 1.1.0  
 **Maintainer:** NXP Semiconductor
 ```
