@@ -63,7 +63,7 @@ i.MX BSP  			| [6.18.54](https://www.nxp.com/design/design-center/software/embed
 
 ### EVK Device Tree Selection
 
-> **NOTE:** Other platforms, such as i.MX95 FRDM and i.MX952 FRDM, can also run this demo using a board-specific DTB that enables two cameras and two displays. The EVK DTBs below are examples; use the corresponding DTB for your board. The platform-specific object detection limitations documented below still apply.
+> **NOTE:** Other platforms, such as i.MX95 FRDM and i.MX952 FRDM, can also run this demo using a board-specific DTB that enables two cameras and two displays. The EVK DTBs below are examples; use the corresponding DTB for your board. For NPU-based object detection, use the model for your SoC as described under [With Object Detection](#with-object-detection).
 
 #### i.MX952 EVK
 
@@ -208,20 +208,29 @@ This runs with two synchronized cameras using EGL preview.
 
 ### With Object Detection
 
-**Note:** In this CMS demo release, object detection on the i.MX952 EVK is supported only on the CPU (`-d 1`). NPU-based object detection (`-d 2`) is not supported on i.MX952.
+For NPU-based object detection (`-d 2`), the default model file, `ssdlite_mobilenet_v2_coco_quant_uint8_float32_no_postprocess_neutron.tflite`, is for i.MX95.
+
+On i.MX952, after copying the models to the target, run the following in `/root/` to replace the default model with the i.MX952 model under the filename expected by the demo:
+
+```bash
+mv ssdlite_mobilenet_v2_coco_quant_uint8_float32_no_postprocess_neutron_952.tflite \
+   ssdlite_mobilenet_v2_coco_quant_uint8_float32_no_postprocess_neutron.tflite
+```
+
+After this rename, use the same NPU setup and launch commands as on i.MX95.
 
 ```bash
 # CPU-based detection
 systemctl stop 'weston*'
 ./libcamera_CMS -n 2 -p 1 -d 1
 
-# NPU-based detection on i.MX95 EVK
+# NPU-based detection on i.MX95 or i.MX952 EVK
 systemctl stop 'weston*'
 export NEUTRON_ENABLE_ZERO_COPY=0
 ./libcamera_CMS -n 2 -p 1 -d 2
 ```
 
-**Important:** Disable Neutron zero-copy by setting `NEUTRON_ENABLE_ZERO_COPY=0` before launching NPU-based detection on the i.MX95 EVK. In the tested setup, enabling zero-copy (`NEUTRON_ENABLE_ZERO_COPY=1`) caused inference to complete successfully but return no detected objects.
+**Important:** Disable Neutron zero-copy by setting `NEUTRON_ENABLE_ZERO_COPY=0` before launching NPU-based detection. In the tested i.MX95 EVK setup, enabling zero-copy (`NEUTRON_ENABLE_ZERO_COPY=1`) caused inference to complete successfully but return no detected objects.
 
 ### Command Line Arguments
 
