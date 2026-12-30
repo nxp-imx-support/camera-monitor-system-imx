@@ -228,6 +228,49 @@ bool G2DScaler::scaleAndConvertNV12ToRGB_DMABuf(
     return (ret == 0);
 }
 
+bool G2DScaler::convertXRGB8888ToNV12_DMABuf(
+    int xrgb_fd, int y_fd, int uv_fd, int width, int height,
+    int xrgb_stride_bytes, int nv12_stride, uint32_t xrgb_offset)
+{
+    if (!g2d_handle_ || xrgb_fd < 0 || y_fd < 0 || uv_fd < 0 ||
+        width <= 0 || height <= 0 || width % 2 || height % 2 ||
+        xrgb_stride_bytes % 4 || xrgb_stride_bytes / 4 < width ||
+        nv12_stride < width || nv12_stride % 2) {
+        std::cerr << "[G2D] Invalid XRGB-to-NV12 buffer layout" << std::endl;
+        return false;
+    }
+
+    struct g2d_surface_dmabuf src{};
+    src.base.format = G2D_BGRX8888;
+    src.base.right = src.base.width = width;
+    src.base.bottom = src.base.height = height;
+    src.base.stride = xrgb_stride_bytes / 4;
+    src.base.rot = G2D_ROTATION_0;
+    src.plane_fd[0] = xrgb_fd;
+    src.plane_offset[0] = xrgb_offset;
+
+    struct g2d_surface_dmabuf dst{};
+    dst.base.format = G2D_NV12;
+    dst.base.right = dst.base.width = width;
+    dst.base.bottom = dst.base.height = height;
+    dst.base.stride = nv12_stride;
+    dst.base.rot = G2D_ROTATION_0;
+    dst.plane_fd[0] = y_fd;
+    dst.plane_fd[1] = uv_fd;
+
+    const int blit = g2d_blit_dmabuf(g2d_handle_, &src, &dst);
+    if (blit != 0) {
+        std::cerr << "[G2D] XRGB-to-NV12 blit failed: " << blit << std::endl;
+        return false;
+    }
+    const int finish = g2d_finish(g2d_handle_);
+    if (finish != 0) {
+        std::cerr << "[G2D] XRGB-to-NV12 finish failed: " << finish << std::endl;
+        return false;
+    }
+    return true;
+}
+
 bool G2DScaler::convertXRGB8888ToYUYV_DMABuf(
     int xrgb_dma_fd,
     int yuyv_dma_fd,

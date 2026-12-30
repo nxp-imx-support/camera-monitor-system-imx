@@ -38,12 +38,25 @@ public:
     bool setup(int width, int height, const std::string& codec, 
                int bitrate, const std::string& output_file,
                EncoderMode mode = EncoderMode::DMABUF,
-               InputFormat input_format = InputFormat::NV12M);
+               InputFormat input_format = InputFormat::NV12M,
+               bool require_exact_format = false);
 
     // Encode from DMA-BUF fds (NV12M dual-plane, zero-copy) - DMABUF mode only
     bool encodeFromDMABuf(int y_fd, int uv_fd, 
                           size_t y_size, size_t uv_size,
                           int stride, uint64_t timestamp);
+
+    struct NV12Layout {
+        uint32_t y_stride = 0;
+        uint32_t uv_stride = 0;
+        uint32_t y_size = 0;
+        uint32_t uv_size = 0;
+    };
+
+    NV12Layout nv12Layout() const { return nv12_layout_; }
+    uint32_t outputBufferCount() const { return output_buffer_count_; }
+    bool encodeOwnedNV12(int y_fd, int uv_fd, std::shared_ptr<const void> owner);
+    void serviceNV12Queues();
 
     // Encode from DMA-BUF fd (YUYV single-plane, zero-copy) - DMABUF mode only
     bool encodeFromDMABuf_YUYV(int yuyv_fd, size_t yuyv_size,
@@ -57,13 +70,15 @@ public:
 
 private:
     bool openV4L2Device();
-    bool setupV4L2Format();
+    bool setupV4L2Format(bool require_exact_format);
     bool allocateBuffers();
     bool startStreaming();
     void stopStreaming();
     
     // DMABUF mode encoding
-    bool encodeFrameV4L2_DMABUF(int y_fd, int uv_fd);
+    bool encodeFrameV4L2_DMABUF(int y_fd, int uv_fd,
+                               std::shared_ptr<const void> owner = {});
+    int dequeueNV12Input();
     
     bool writeH264Output();
     
@@ -84,6 +99,7 @@ private:
     
     EncoderMode mode_;
     InputFormat input_format_;
+    NV12Layout nv12_layout_;
     
     // V4L2 resources
     int v4l2_fd_;
@@ -94,6 +110,7 @@ private:
         size_t length[2];
         int dmabuf_fd[2]; // DMA-BUF fds (DMABUF mode, unused)
         bool queued;
+        std::shared_ptr<const void> owner;
     };
     
     std::vector<V4L2Buffer> output_buffers_;
@@ -110,6 +127,7 @@ private:
     AVFormatContext* format_ctx_;
     AVStream* video_stream_;
     int64_t next_pts_;
+    bool mux_header_written_ = false;
 };
 
 } // namespace imx95

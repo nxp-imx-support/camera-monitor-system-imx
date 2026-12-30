@@ -31,6 +31,10 @@
 #include "mesh.hpp"
 #include <stdlib.h>
 #include <fcntl.h>
+#include <chrono>
+#include <limits>
+#include <system_error>
+#include <libcamera/base/unique_fd.h>
 
 #include <opencv2/opencv.hpp>
 
@@ -237,33 +241,25 @@ private:
 
     // VPU Encoder
     std::unique_ptr<imx95::VPUEncoder> vpu_encoder_;
-    bool vpu_encoder_enabled_ = false;
-    std::string encoder_codec_;
-    int encoder_bitrate_ = 0;
-    std::string encoder_output_file_;
+    std::unique_ptr<imx95::G2DScaler> recording_scaler_;
+    imx95::VPUEncoder::NV12Layout recording_layout_;
+    size_t max_recording_buffers_ = 0;
+    unsigned int recording_drops_ = 0;
     
-    // Encoding thread
-    struct EncodingJob {
-        int y_fd = -1;           // Y plane DMA-BUF fd
-        int uv_fd = -1;          // UV plane DMA-BUF fd
-        size_t y_size = 0;       // Y plane size in bytes
-        size_t uv_size = 0;      // UV plane size in bytes
-        int width;
-        int height;
-        int stride;
-        uint64_t timestamp;
+    struct RecordingBuffer {
+        libcamera::UniqueFD y;
+        libcamera::UniqueFD uv;
     };
     
     std::thread encoding_thread_;
     std::mutex encoding_mutex_;
     std::condition_variable encoding_cv_;
-    std::deque<EncodingJob> encoding_queue_;
+    std::deque<std::shared_ptr<RecordingBuffer>> encoding_queue_;
+    std::vector<std::shared_ptr<RecordingBuffer>> recording_buffers_;
     std::atomic<bool> encoding_running_{false};
-    static constexpr int MAX_ENCODING_QUEUE_SIZE = 32;
     
     void encodingWorker();
-    void submitEncodingJobDMABuf(int yuyv_dma_fd, size_t yuyv_size,
-                             int width, int height, uint64_t timestamp);
+    void submitRecordingFrame(struct gbm_bo *bo);
 
 };
 
@@ -735,14 +731,9 @@ EglPreview::~EglPreview()
     std::cout << "[EGL] Stopping threads..." << std::endl;
 
     // Stop encoding thread
-    if (vpu_encoder_enabled_) {
-        encoding_running_ = false;
-        encoding_cv_.notify_all();
-        if (encoding_thread_.joinable()) {
-            encoding_thread_.join();
-        }
-        vpu_encoder_.reset();
-    }
+    if (encoding_thread_.joinable()) {
+        disableVPUEncoder();
+	}
 
 	detection_running_ = false;
     
@@ -1139,177 +1130,179 @@ void EglPreview::makeBuffer(libcamera::FrameBuffer* framebuffer,
 
 void EglPreview::enableVPUEncoder(const std::string& codec, int bitrate, const std::string& output_file)
 {
-    encoder_codec_ = codec;
-    encoder_bitrate_ = bitrate;
-    encoder_output_file_ = output_file;
-    
-    vpu_encoder_enabled_ = true;
+    if (encoding_thread_.joinable())
+        disableVPUEncoder();
+
+    const auto max_dimension = static_cast<unsigned int>(std::numeric_limits<int>::max());
+    if (!width_ || !height_ || width_ > max_dimension || height_ > max_dimension ||
+        width_ % 2 || height_ % 2) {
+        std::cerr << "[EGL] NV12 recording requires positive, even dimensions" << std::endl;
+        return;
+    }
+
+    auto scaler = std::make_unique<imx95::G2DScaler>();
+    if (!scaler->setup(width_, height_, width_, width_, height_))
+        return;
+
+    auto encoder = std::make_unique<imx95::VPUEncoder>();
+    if (!encoder->setup(width_, height_, codec, bitrate, output_file,
+                        imx95::EncoderMode::DMABUF, imx95::InputFormat::NV12M, true)) {
+        std::cerr << "[EGL] Failed to set up NV12M recording" << std::endl;
+        return;
+    }
+    const auto layout = encoder->nv12Layout();
+    const auto image_bytes = static_cast<uint64_t>(layout.y_stride) * height_;
+    if (layout.y_stride < static_cast<uint32_t>(width_) || layout.y_stride % 2 ||
+        layout.y_stride > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+        layout.y_stride != layout.uv_stride ||
+        layout.y_size < image_bytes || layout.uv_size < image_bytes / 2 ||
+        encoder->outputBufferCount() == 0) {
+        std::cerr << "[EGL] Encoder NV12M layout cannot be written by G2D: strides "
+                  << layout.y_stride << '/' << layout.uv_stride << ", sizes "
+                  << layout.y_size << '/' << layout.uv_size << std::endl;
+        return;
+    }
+    recording_layout_ = layout;
+    max_recording_buffers_ = static_cast<size_t>(encoder->outputBufferCount()) + 2;
+    recording_drops_ = 0;
+    recording_scaler_ = std::move(scaler);
+    vpu_encoder_ = std::move(encoder);
     encoding_running_ = true;
-    
-    encoding_thread_ = std::thread(&EglPreview::encodingWorker, this);
-    
+    try {
+        encoding_thread_ = std::thread(&EglPreview::encodingWorker, this);
+    } catch (const std::system_error &e) {
+        std::cerr << "[EGL] Failed to start recording worker: " << e.what() << std::endl;
+        disableVPUEncoder();
+        return;
+    }
+
     std::cout << "[EGL] VPU Encoder enabled: " << codec << " @ " << bitrate << " bps" << std::endl;
+    std::cout << "[EGL] NV12M stride: " << layout.y_stride << ", plane sizes: "
+              << layout.y_size << '/' << layout.uv_size << " bytes" << std::endl;
     std::cout << "[EGL] Output file: " << output_file << std::endl;
 }
 
 void EglPreview::disableVPUEncoder()
 {
-    encoding_running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(encoding_mutex_);
+        encoding_running_ = false;
+    }
     encoding_cv_.notify_all();
     
     if (encoding_thread_.joinable()) {
         encoding_thread_.join();
     }
     
-    if (vpu_encoder_) {
-        vpu_encoder_->stop();
-    }
     vpu_encoder_.reset();
-    
-    vpu_encoder_enabled_ = false;
+    encoding_queue_.clear();
+    recording_buffers_.clear();
+    recording_scaler_.reset();
     std::cout << "[EGL] VPU Encoder disabled" << std::endl;
 }
 
-// ===== Encoding worker thread =====
 void EglPreview::encodingWorker()
 {
-    std::cout << "[EGL EncodingWorker] Thread started (DMA-BUF mode)" << std::endl;
-    
-    while (encoding_running_) {
-        EncodingJob job;
-        bool has_job = false;
-
+    unsigned int dropped = 0;
+    for (;;) {
+        std::shared_ptr<RecordingBuffer> frame;
         {
             std::unique_lock<std::mutex> lock(encoding_mutex_);
-            encoding_cv_.wait(lock, [this] {
-                return !encoding_queue_.empty() || !encoding_running_;
+            encoding_cv_.wait_for(lock, std::chrono::milliseconds(5), [this] {
+                return !encoding_running_ || !encoding_queue_.empty();
             });
-            
-            if (!encoding_running_) break;
-            
+            if (encoding_queue_.empty() && !encoding_running_)
+                break;
             if (!encoding_queue_.empty()) {
-                job = encoding_queue_.front();
+                frame = std::move(encoding_queue_.front());
                 encoding_queue_.pop_front();
-                has_job = true;
             }
         }
 
-        if (has_job) {
-            auto t0 = std::chrono::high_resolution_clock::now();
-
-            if (!vpu_encoder_) {
-                vpu_encoder_ = std::make_unique<imx95::VPUEncoder>();
-                
-                std::cout << "[EGL EncodingWorker] Setting up encoder " 
-                          << job.width << "x" << job.height << "..." << std::endl;
-                
-               imx95::InputFormat input_fmt = (job.uv_fd < 0) 
-                    ? imx95::InputFormat::YUYV 
-                    : imx95::InputFormat::NV12M;
-                
-                if (!vpu_encoder_->setup(job.width, job.height, 
-                                         encoder_codec_, encoder_bitrate_, 
-                                         encoder_output_file_,
-                                         imx95::EncoderMode::DMABUF,
-                                         input_fmt)) { 
-                    std::cerr << "[EGL] Failed to setup VPU encoder" << std::endl;
-                    vpu_encoder_.reset();
-                    encoding_running_ = false;
-                    return;
-                }
-                
-                std::cout << "[EGL] VPU encoder initialized (DMABUF mode): " 
-                          << job.width << "x" << job.height << std::endl;
-            }
-            
-            if (vpu_encoder_ && vpu_encoder_->isInitialized()) {
-                auto t1 = std::chrono::high_resolution_clock::now();
-                // YUYV formt
-                vpu_encoder_->encodeFromDMABuf_YUYV(
-                    job.y_fd,
-                    job.y_size,
-                    job.stride,
-                    job.timestamp
-                );
-
-                auto t2 = std::chrono::high_resolution_clock::now();
-                
-                static int encode_count = 0;
-                static uint64_t total_encode_us = 0;
-                static uint64_t total_total_us = 0;
-                
-                auto encode_time = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1);
-                auto total_time = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t0);
-                
-                total_encode_us += encode_time.count();
-                total_total_us += total_time.count();
-                
-                if (++encode_count % 300 == 0) {
-                    std::cout << "========================================================" << std::endl;
-                    std::cout << "  EGL Encoding Worker Performance (avg 300 frames)       " << std::endl;
-                    std::cout << "========================================================" << std::endl;
-                    printf("  VPU encode:    %6.2f ms  (DMA-BUF zero-copy)        \n", 
-                           total_encode_us / 300000.0);
-                    printf("  Total:         %6.2f ms                              \n", 
-                           total_total_us / 300000.0);
-                    printf("  Max FPS:       %6.2f                                  \n", 
-                           300000000.0 / total_total_us);
-                    printf("  Queue size:    %zu                                    \n", 
-                           encoding_queue_.size());
-                    std::cout << "========================================================" << std::endl;
-                    total_encode_us = 0;
-                    total_total_us = 0;
-                }
-            }
+        vpu_encoder_->serviceNV12Queues();
+        if (frame && !vpu_encoder_->encodeOwnedNV12(frame->y.get(), frame->uv.get(), frame)) {
+            if (++dropped % 30 == 1)
+                std::cerr << "[EGL] VPU did not queue frame (" << dropped << " dropped)" << std::endl;
         }
     }
-    
-    std::cout << "[EGL EncodingWorker] Thread stopped" << std::endl;
+    vpu_encoder_->serviceNV12Queues();
 }
 
-// ===== Submit encoding job =====
-void EglPreview::submitEncodingJobDMABuf(int yuyv_dma_fd, size_t yuyv_size,
-                                         int width, int height, uint64_t timestamp)
+void EglPreview::submitRecordingFrame(struct gbm_bo *bo)
 {
-    if (!vpu_encoder_enabled_ || !encoding_running_) {
-        static int skip_count = 0;
-        if (++skip_count % 60 == 0) {
-            std::cout << " [EGL submitEncodingJob] Skipped " << skip_count 
-                      << " frames (enabled=" << vpu_encoder_enabled_ 
-                      << ", running=" << encoding_running_ << ")" << std::endl;
-        }
+    if (!encoding_running_)
+        return;
+
+    const auto modifier = gbm_bo_get_modifier(bo);
+    const auto stride = gbm_bo_get_stride(bo);
+    if (gbm_bo_get_format(bo) != GBM_FORMAT_XRGB8888 ||
+        (modifier != DRM_FORMAT_MOD_LINEAR && modifier != DRM_FORMAT_MOD_INVALID) ||
+        stride > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+        std::cerr << "[EGL] Unsupported GBM buffer layout for G2D recording" << std::endl;
+        disableVPUEncoder();
         return;
     }
-    
-    bool dropped = false;
-    {
-        std::lock_guard<std::mutex> lock(encoding_mutex_);
-        
-        if (encoding_queue_.size() >= MAX_ENCODING_QUEUE_SIZE) {
-            static int drop_count = 0;
-            if (++drop_count % 30 == 0) {
-                std::cout << "[EGL] Encoding too slow, dropped " 
-                          << drop_count << " frames (queue full)" << std::endl;
-            }
-            dropped = true;
-        } else {
-            EncodingJob job;
-            job.y_fd = yuyv_dma_fd;
-            job.uv_fd = -1;
-            job.y_size = yuyv_size;
-            job.uv_size = 0;
-            job.width = width;
-            job.height = height;
-            job.stride = width * 2;      // YUYV stride
-            job.timestamp = timestamp;
-            
-            encoding_queue_.push_back(job);
+
+    std::shared_ptr<RecordingBuffer> frame;
+    for (const auto &buffer : recording_buffers_) {
+        // The queue and the VPU OUTPUT slot each retain the frame while using it.
+        if (buffer.use_count() == 1) {
+            frame = buffer;
+            break;
         }
     }
-    
-    if (!dropped) {
-        encoding_cv_.notify_one();
+    if (!frame) {
+        if (recording_buffers_.size() == max_recording_buffers_) {
+            if (++recording_drops_ % 30 == 1)
+                std::cerr << "[EGL] No free recording buffer (" << recording_drops_ << " dropped)" << std::endl;
+            return;
+        }
+        libcamera::UniqueFD heap(open("/dev/dma_heap/linux,cma", O_RDWR | O_CLOEXEC));
+        if (!heap.isValid()) {
+            std::cerr << "[EGL] Failed to open recording DMA heap: " << strerror(errno) << std::endl;
+            disableVPUEncoder();
+            return;
+        }
+        const auto allocate = [&heap](uint32_t size) {
+            struct dma_heap_allocation_data allocation{};
+            allocation.len = size;
+            allocation.fd_flags = O_RDWR | O_CLOEXEC;
+            if (ioctl(heap.get(), DMA_HEAP_IOCTL_ALLOC, &allocation) < 0) {
+                std::cerr << "[EGL] Failed to allocate recording DMA-BUF: " << strerror(errno) << std::endl;
+                return libcamera::UniqueFD();
+            }
+            return libcamera::UniqueFD(allocation.fd);
+        };
+        frame = std::make_shared<RecordingBuffer>();
+        frame->y = allocate(recording_layout_.y_size);
+        if (frame->y.isValid())
+            frame->uv = allocate(recording_layout_.uv_size);
+        if (!frame->y.isValid() || !frame->uv.isValid()) {
+            disableVPUEncoder();
+            return;
+        }
+        recording_buffers_.push_back(frame);
     }
+
+    libcamera::UniqueFD rgb(gbm_bo_get_fd(bo));
+    if (!rgb.isValid()) {
+        std::cerr << "[EGL] Failed to export GBM recording buffer: " << strerror(errno) << std::endl;
+        return;
+    }
+    if (!recording_scaler_->convertXRGB8888ToNV12_DMABuf(
+            rgb.get(), frame->y.get(), frame->uv.get(), width_, height_, stride,
+            recording_layout_.y_stride, gbm_bo_get_offset(bo, 0))) {
+        disableVPUEncoder();
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(encoding_mutex_);
+        if (!encoding_running_)
+            return;
+        encoding_queue_.push_back(std::move(frame));
+    }
+    encoding_cv_.notify_one();
 }
 
 bool EglPreview::allocateDRMBuffer(int index, size_t size)
@@ -1418,9 +1411,8 @@ void EglPreview::ShowBuffer(libcamera::FrameBuffer* buffer,
     last_buffer_ = buffer;
 
 	if (detector_type_ != DETECTOR_NONE) {
-		const int DETECTION_INTERVAL = 1;
-		
-		if (frame_cnt % DETECTION_INTERVAL == 0) {
+		if (detector_type_ != DETECTOR_SSD_NPU ||
+		    frame_cnt % CMS_NPU_DETECTION_INTERVAL == 0) {
 			submitDetectionJob(buf.y_fd, span, info, 1);
 		}
 
@@ -1457,131 +1449,7 @@ void EglPreview::ShowBuffer(libcamera::FrameBuffer* buffer,
         throw std::runtime_error("Failed to lock front buffer");
     }
 
-    // ===== VPU Encoding: XRGB -> YUYV  =====
-    if (vpu_encoder_enabled_) {
-        int gbm_fd = gbm_bo_get_fd(bo);
-        if (gbm_fd < 0) {
-            std::cerr << "[EGL] Failed to get GBM BO fd" << std::endl;
-        } else {
-            static int yuyv_dma_fd = -1;
-            static bool yuyv_allocated = false;
-            
-            if (!yuyv_allocated) {
-                int heap_fd = open("/dev/dma_heap/linux,cma", O_RDWR);
-                if (heap_fd < 0) {
-                    std::cerr << "[EGL] Failed to open DMA-Heap" << std::endl;
-                } else {
-                    struct dma_heap_allocation_data {
-                        uint64_t len;
-                        uint32_t fd;
-                        uint32_t fd_flags;
-                        uint64_t heap_flags;
-                    };
-                    
-                    struct dma_heap_allocation_data alloc_data = {};
-                    alloc_data.len = width_ * height_ * 2;  // YUYV: 2 bytes/pixel
-                    alloc_data.fd = 0;
-                    alloc_data.fd_flags = O_RDWR | O_CLOEXEC;
-                    alloc_data.heap_flags = 0;
-
-                    if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc_data) == 0) {
-                        yuyv_dma_fd = alloc_data.fd;
-                        yuyv_allocated = true;
-                        std::cout << "[EGL ShowBuffer] Allocated YUYV DMA-BUF: fd=" << yuyv_dma_fd 
-                                  << ", size=" << (width_ * height_ * 2) << " bytes" << std::endl;
-                    }
-                    close(heap_fd);
-                }
-            }
-            
-            auto t1 = std::chrono::high_resolution_clock::now();
-            
-            bool g2d_success = false;
-            if (yuyv_dma_fd >= 0 && g2d_scaler_) {
-                g2d_success = g2d_scaler_->convertXRGB8888ToYUYV_DMABuf(
-                    gbm_fd,
-                    yuyv_dma_fd,
-                    width_,
-                    height_
-                );
-            }
-            
-            auto t2 = std::chrono::high_resolution_clock::now();
-            
-            if (g2d_success) {
-                uint64_t timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
-                
-                bool dropped = false;
-                {
-                    std::lock_guard<std::mutex> lock(encoding_mutex_);
-                    
-                    if (encoding_queue_.size() >= MAX_ENCODING_QUEUE_SIZE) {
-                        static int drop_count = 0;
-                        if (++drop_count % 30 == 0) {
-                            std::cout << "[EGL ShowBuffer] Encoding too slow, dropped " 
-                                      << drop_count << " frames (queue full)" << std::endl;
-                        }
-                        dropped = true;
-                    } else {
-                        EncodingJob job;
-                        job.y_fd = yuyv_dma_fd;
-                        job.uv_fd = -1;
-                        job.y_size = width_ * height_ * 2;
-                        job.uv_size = 0;
-                        job.width = width_;
-                        job.height = height_;
-                        job.stride = width_ * 2;     // YUYV stride
-                        job.timestamp = timestamp;
-                        
-                        encoding_queue_.push_back(job);
-                        
-                        static int queue_count = 0;
-                        if (++queue_count % 60 == 0) {
-                            std::cout << " [EGL ShowBuffer] Queued encoding job " << queue_count 
-                                      << " (queue size=" << encoding_queue_.size() 
-                                      << ", yuyv_fd=" << yuyv_dma_fd << ")" << std::endl;
-                        }
-                    }
-                }
-                
-                if (!dropped) {
-                    encoding_cv_.notify_one();
-                }
-            }
-            
-            auto t3 = std::chrono::high_resolution_clock::now();
-            
-            static int perf_count = 0;
-            static uint64_t total_g2d_us = 0;
-            static uint64_t total_submit_us = 0;
-            
-            auto g2d_time = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1);
-            auto submit_time = std::chrono::duration_cast<std::chrono::microseconds>(t3 - t2);
-            
-            total_g2d_us += g2d_time.count();
-            total_submit_us += submit_time.count();
-            
-            if (++perf_count % 300 == 0) {
-                std::cout << "========================================================" << std::endl;
-                std::cout << "  G2D XRGB->YUYV Zero-Copy Performance (avg 300 frames)  " << std::endl;
-                std::cout << "  (ShowBuffer - Single Camera)                          " << std::endl;
-                std::cout << "========================================================" << std::endl;
-                printf("  G2D convert:   %6.2f ms  (DMA-BUF zero-copy)         \n", 
-                       total_g2d_us / 300000.0);
-                printf("  Submit job:    %6.2f ms                              \n", 
-                       total_submit_us / 300000.0);
-                printf("  Total:         %6.2f ms                              \n", 
-                       (total_g2d_us + total_submit_us) / 300000.0);
-                printf("  Max FPS:       %6.2f                                  \n", 
-                       300000000.0 / (total_g2d_us + total_submit_us));
-                std::cout << "========================================================" << std::endl;
-                total_g2d_us = 0;
-                total_submit_us = 0;
-            }
-            
-            close(gbm_fd);
-        }
-    }
+    submitRecordingFrame(bo);
 
     uint32_t fb_id = 0;
     uint32_t *fb_ptr = (uint32_t *)gbm_bo_get_user_data(bo);
@@ -1678,10 +1546,12 @@ void EglPreview::ShowBufferDual(libcamera::FrameBuffer* buffer1,
     last_buffer2_ = buffer2;
 
 	if (detector_type_ != DETECTOR_NONE) {
-		const int DETECTION_INTERVAL = 2;
-		if (frame_cnt % DETECTION_INTERVAL == 0) {
+		const int detection_interval =
+			detector_type_ == DETECTOR_SSD_NPU ? CMS_NPU_DETECTION_INTERVAL : 2;
+		if (frame_cnt % detection_interval == 0) {
 			submitDetectionJob(buf1.y_fd, span1, info1, 1);
-		} else if (frame_cnt % DETECTION_INTERVAL == 1) {
+		}
+		if (detection_interval == 1 || frame_cnt % detection_interval == 1) {
 			submitDetectionJob(buf2.y_fd, span2, info2, 2);
 		}
 
@@ -1723,103 +1593,7 @@ void EglPreview::ShowBufferDual(libcamera::FrameBuffer* buffer1,
         throw std::runtime_error("Failed to lock front buffer");
     }
 
-    // ===== VPU Encoding: XRGB -> YUYV =====
-    if (vpu_encoder_enabled_) {
-        //auto t0 = std::chrono::high_resolution_clock::now();
-        
-        int gbm_fd = gbm_bo_get_fd(bo);
-        if (gbm_fd < 0) {
-            std::cerr << "[EGL] Failed to get GBM BO fd" << std::endl;
-        } else {
-            static int yuyv_dma_fd = -1;
-            static bool yuyv_allocated = false;
-            
-            if (!yuyv_allocated) {
-                int heap_fd = open("/dev/dma_heap/linux,cma", O_RDWR);
-                if (heap_fd < 0) {
-                    std::cerr << "[EGL] Failed to open DMA-Heap" << std::endl;
-                } else {
-                    struct dma_heap_allocation_data {
-                        uint64_t len;
-                        uint32_t fd;
-                        uint32_t fd_flags;
-                        uint64_t heap_flags;
-                    };
-                    
-                    struct dma_heap_allocation_data alloc_data = {};
-                    alloc_data.len = width_ * height_ * 2;  // YUYV: 2 bytes/pixel
-                    alloc_data.fd = 0;
-                    alloc_data.fd_flags = O_RDWR | O_CLOEXEC;
-                    alloc_data.heap_flags = 0;
-
-                    if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc_data) == 0) {
-                        yuyv_dma_fd = alloc_data.fd;
-                        yuyv_allocated = true;
-                        std::cout << "[EGL] Allocated YUYV DMA-BUF: fd=" << yuyv_dma_fd 
-                                  << ", size=" << (width_ * height_ * 2) << " bytes" << std::endl;
-                    }
-                    close(heap_fd);
-                }
-            }
-            
-            auto t1 = std::chrono::high_resolution_clock::now();
-            
-            bool g2d_success = false;
-            if (yuyv_dma_fd >= 0 && g2d_scaler_) {
-                g2d_success = g2d_scaler_->convertXRGB8888ToYUYV_DMABuf(
-                    gbm_fd,
-                    yuyv_dma_fd,
-                    width_,
-                    height_
-                );
-            }
-            
-            auto t2 = std::chrono::high_resolution_clock::now();
-            
-            if (g2d_success) {
-                uint64_t timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
-                
-                submitEncodingJobDMABuf(
-                    yuyv_dma_fd,    // YUYV DMA-BUF fd
-                    width_ * height_ * 2,  // YUYV size
-                    width_,
-                    height_,
-                    timestamp
-                );
-            }
-            
-            auto t3 = std::chrono::high_resolution_clock::now();
-            
-            static int perf_count = 0;
-            static uint64_t total_g2d_us = 0;
-            static uint64_t total_submit_us = 0;
-            
-            auto g2d_time = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1);
-            auto submit_time = std::chrono::duration_cast<std::chrono::microseconds>(t3 - t2);
-            
-            total_g2d_us += g2d_time.count();
-            total_submit_us += submit_time.count();
-            
-            if (++perf_count % 300 == 0) {
-                std::cout << "========================================================" << std::endl;
-                std::cout << "  G2D XRGB->YUYV Zero-Copy Performance (avg 300 frames)  " << std::endl;
-                std::cout << "========================================================" << std::endl;
-                printf("  G2D convert:   %6.2f ms  (DMA-BUF zero-copy)         \n", 
-                       total_g2d_us / 300000.0);
-                printf("  Submit job:    %6.2f ms                              \n", 
-                       total_submit_us / 300000.0);
-                printf("  Total:         %6.2f ms                              \n", 
-                       (total_g2d_us + total_submit_us) / 300000.0);
-                printf("  Max FPS:       %6.2f                                  \n", 
-                       300000000.0 / (total_g2d_us + total_submit_us));
-                std::cout << "========================================================" << std::endl;
-                total_g2d_us = 0;
-                total_submit_us = 0;
-            }
-            
-            close(gbm_fd);
-        }
-    }
+    submitRecordingFrame(bo);
 
     // Create a per-BO DRM framebuffer. The original static composite_fb always
     // pointed to the first GBM BO's memory while the GPU rendered into a

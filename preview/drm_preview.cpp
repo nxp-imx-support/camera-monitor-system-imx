@@ -263,7 +263,8 @@ private:
 		int camera_id1;
 		int camera_id2;
 		uint64_t timestamp;
-		bool valid = false;
+		int copies_completed = 0;
+		bool copy_failed = false;
 	};
 
 	std::deque<DetectionJobDual> job_queue_dual_;
@@ -271,6 +272,7 @@ private:
 	void submitDetectionJobDual(int fd1, libcamera::Span<uint8_t> span1, const StreamInfo &info1,
 								int fd2, libcamera::Span<uint8_t> span2, const StreamInfo &info2);
 	void detectionWorkerDual();
+	void completeDualCopy(int buffer_index, bool success);
 	
 	std::thread detection_thread_dual_;
 	
@@ -884,7 +886,10 @@ DrmPreview::~DrmPreview()
 		}
 	}
 
-	detection_running_ = false;
+	{
+		std::scoped_lock lock(job_mutex_, copy_mutex_);
+		detection_running_ = false;
+	}
 	job_cv_.notify_all();
 	copy_cv_.notify_all();
     dirty_job_cv_.notify_all();
@@ -1368,8 +1373,8 @@ void DrmPreview::ShowBuffer(libcamera::FrameBuffer* buffer,
 
     // ===== Object Detection =====
     if (detector_type_ == DETECTOR_SSD_CPU || detector_type_ == DETECTOR_SSD_NPU) {
-         const int DETECTION_INTERVAL = 1;
-        if (frame_cnt % DETECTION_INTERVAL == 0) {
+        if (detector_type_ != DETECTOR_SSD_NPU ||
+            frame_cnt % CMS_NPU_DETECTION_INTERVAL == 0) {
             submitDetectionJob(buf.y_fd, span, info, 1);
         }
         // ===== Draw Detections =====
@@ -1505,7 +1510,10 @@ void DrmPreview::ShowBufferDual(libcamera::FrameBuffer* buffer1,
 
     // ===== Object Detection =====
     if (detector_type_ == DETECTOR_SSD_CPU || detector_type_ == DETECTOR_SSD_NPU) {
-        submitDetectionJobDual(buf1.y_fd, span1, info1, buf2.y_fd, span2, info2);
+        if (detector_type_ != DETECTOR_SSD_NPU ||
+            frame_cnt % CMS_NPU_DETECTION_INTERVAL == 0) {
+            submitDetectionJobDual(buf1.y_fd, span1, info1, buf2.y_fd, span2, info2);
+        }
 
         // ===== Draw Detections =====
         drawDetections(span1, info1, 1);
@@ -1732,7 +1740,10 @@ void DrmPreview::copyWorker()
             if (!success) {
                 std::cerr << "[CopyWorker] G2D conversion failed for buffer " 
                           << job.buffer_index << ", camera " << job.camera_id << std::endl;
-                releaseBuffer(job.buffer_index);
+                if (camera_num_ == 2)
+                    completeDualCopy(job.buffer_index, false);
+                else
+                    releaseBuffer(job.buffer_index);
                 continue;
             }
 
@@ -1778,31 +1789,7 @@ void DrmPreview::copyWorker()
                 job_cv_.notify_one();
             }
             else if (camera_num_ == 2) {
-                std::lock_guard<std::mutex> lock(job_mutex_);
-                bool should_notify = false;
-                
-                for (auto& dual_job : job_queue_dual_) {
-                    if (dual_job.buffer_index1 == job.buffer_index) {
-                        auto& buffer2 = ring_buffers_[dual_job.buffer_index2];
-
-                        if (buffer2.resize_completed) {
-                            should_notify = true;
-                        }
-                        break;
-                    } 
-                    else if (dual_job.buffer_index2 == job.buffer_index) {
-                        auto& buffer1 = ring_buffers_[dual_job.buffer_index1];
-
-                        if (buffer1.resize_completed) {
-                            should_notify = true;
-                        }
-                        break;
-                    }
-                }
-
-                if (should_notify) {
-                    job_cv_.notify_one();
-                }
+                completeDualCopy(job.buffer_index, true);
             }
         }
     }
@@ -2082,235 +2069,101 @@ void DrmPreview::submitDetectionJobDual(int fd1, libcamera::Span<uint8_t> span1,
     job2.buffer_index = buffer_index2;
     job2.valid = true;
 
-    {
-        std::lock_guard<std::mutex> lock(copy_mutex_);
-        copy_queue_.push_back(job1);
-        copy_queue_.push_back(job2);
-    }
-    copy_cv_.notify_all();
-    
     DetectionJobDual dual_job;
     dual_job.buffer_index1 = buffer_index1;
     dual_job.buffer_index2 = buffer_index2;
     dual_job.camera_id1 = 1;
     dual_job.camera_id2 = 2;
     dual_job.timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    dual_job.valid = true;
-    
     {
         std::lock_guard<std::mutex> lock(job_mutex_);
         job_queue_dual_.push_back(dual_job);
     }
+    {
+        std::lock_guard<std::mutex> lock(copy_mutex_);
+        copy_queue_.push_back(job1);
+        copy_queue_.push_back(job2);
+    }
+    copy_cv_.notify_one();
+}
+
+void DrmPreview::completeDualCopy(int buffer_index, bool success)
+{
+    std::lock_guard<std::mutex> lock(job_mutex_);
+    for (auto &job : job_queue_dual_) {
+        if (job.buffer_index1 != buffer_index && job.buffer_index2 != buffer_index)
+            continue;
+
+        job.copy_failed |= !success;
+        if (++job.copies_completed == 2)
+            job_cv_.notify_one();
+        return;
+    }
+    std::cerr << "[CopyWorker] No dual detection job for buffer " << buffer_index << std::endl;
 }
 
 void DrmPreview::detectionWorkerDual()
 {
     std::cout << "Detection worker thread (dual) started" << std::endl;
-    while (detection_running_) {
+    int completed_pairs = 0;
+    double sum_cam1 = 0, sum_cam2 = 0;
+    const char *backend = detector_type_ == DETECTOR_SSD_NPU ? "NPU" : "CPU";
+    using Clock = std::chrono::steady_clock;
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+
+    while (true) {
         DetectionJobDual job;
-        bool has_job = false;
-        
         {
             std::unique_lock<std::mutex> lock(job_mutex_);
-            job_cv_.wait(lock, [this] { 
-                return !job_queue_dual_.empty() || !detection_running_; 
+            job_cv_.wait(lock, [this] {
+                return !detection_running_ ||
+                       (!job_queue_dual_.empty() && job_queue_dual_.front().copies_completed == 2);
             });
-            
-            if (!detection_running_) break;
-            
-            if (!job_queue_dual_.empty()) {
-                job = job_queue_dual_.front();
-                job_queue_dual_.pop_front();
-                has_job = true;
-            }
+            if (!detection_running_)
+                break;
+            job = job_queue_dual_.front();
+            job_queue_dual_.pop_front();
         }
-        
-        if (has_job && job.valid && job.buffer_index1 >= 0 && job.buffer_index2 >= 0) {
-            try {
-                auto total_start = std::chrono::high_resolution_clock::now();
-                
-                auto& buffer1 = ring_buffers_[job.buffer_index1];
-                auto& buffer2 = ring_buffers_[job.buffer_index2];
+        try {
+            const auto &buffer1 = ring_buffers_[job.buffer_index1];
+            const auto &buffer2 = ring_buffers_[job.buffer_index2];
+            if (!job.copy_failed &&
+                (!buffer1.rgb_data_ptr || buffer1.resized_width <= 0 || buffer1.resized_height <= 0 ||
+                 !buffer2.rgb_data_ptr || buffer2.resized_width <= 0 || buffer2.resized_height <= 0)) {
+                std::cerr << "[DetectionWorkerDual] Invalid resized data" << std::endl;
+            } else if (!job.copy_failed) {
+                const auto start = Clock::now();
+                auto result1 = processImage(buffer1.rgb_data_ptr, buffer1.resized_width,
+                                            buffer1.resized_height, job.camera_id1);
+                const auto middle = Clock::now();
+                auto result2 = processImage(buffer2.rgb_data_ptr, buffer2.resized_width,
+                                            buffer2.resized_height, job.camera_id2);
+                const auto end = Clock::now();
 
-                while (!buffer1.resize_completed || !buffer2.resize_completed) {
-                    if (!detection_running_) break;
-                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                result1.timestamp = job.timestamp;
+                result2.timestamp = job.timestamp;
+                {
+                    std::lock_guard<std::mutex> lock(result_mutex_);
+                    latest_results_[job.camera_id1] = result1;
+                    latest_results_[job.camera_id2] = result2;
                 }
-
-                if (!detection_running_) {
-                    std::cout << "[DetectionWorkerDual] Detection stopped, releasing buffers" << std::endl;
-                    releaseBuffer(job.buffer_index1);
-                    releaseBuffer(job.buffer_index2);
-                    return;
+                detections_completed_ += 2;
+                sum_cam1 += Milliseconds(middle - start).count();
+                sum_cam2 += Milliseconds(end - middle).count();
+                if (++completed_pairs == 300) {
+                    printf("[DetectionWorkerDual] %s avg over 300 pairs: "
+                           "camera 1 %.2f ms, camera 2 %.2f ms, total %.2f ms\n",
+                           backend, sum_cam1 / 300, sum_cam2 / 300, (sum_cam1 + sum_cam2) / 300);
+                    completed_pairs = 0;
+                    sum_cam1 = sum_cam2 = 0;
                 }
-
-                // Validate G2D output pointers
-                if (!buffer1.rgb_data_ptr || buffer1.resized_width <= 0 || buffer1.resized_height <= 0) {
-                    std::cerr << "[DetectionWorkerDual] Invalid resized data for camera 1:" << std::endl;
-                    releaseBuffer(job.buffer_index1);
-                    releaseBuffer(job.buffer_index2);
-                    return;
-                }
-                
-                if (!buffer2.rgb_data_ptr || buffer2.resized_width <= 0 || buffer2.resized_height <= 0) {
-                    std::cerr << "[DetectionWorkerDual] Invalid resized data for camera 2:" << std::endl;
-                    releaseBuffer(job.buffer_index1);
-                    releaseBuffer(job.buffer_index2);
-                    return;
-                }
-
-                // ===== Extract data before releasing buffers =====
-                const uint8_t* data1_ptr = buffer1.rgb_data_ptr;
-                const uint8_t* data2_ptr = buffer2.rgb_data_ptr;
-                int width1 = buffer1.resized_width;
-                int height1 = buffer1.resized_height;
-                int width2 = buffer2.resized_width;
-                int height2 = buffer2.resized_height;
-
-                // Release buffers immediately after copying pointers
-                releaseBuffer(job.buffer_index1);
-                releaseBuffer(job.buffer_index2);
-                
-                DetectionResult result1, result2;
-
-                if (detector_type_ == DETECTOR_SSD_NPU) {
-                    // ===== NPU parallel detection (runs in separate thread) =====
-                    std::thread npu_thread([this, job, data1_ptr, data2_ptr, width1, height1, width2, height2]() {
-                        try {
-                            auto detect1_start = std::chrono::high_resolution_clock::now();
-                            DetectionResult result1 = processImage(
-                                data1_ptr,
-                                width1,
-                                height1,
-                                job.camera_id1
-                            );
-                            result1.timestamp = job.timestamp;
-
-                            auto detect1_end = std::chrono::high_resolution_clock::now();
-                            auto detect1_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                detect1_end - detect1_start);
-
-                            auto detect2_start = std::chrono::high_resolution_clock::now();
-                            DetectionResult result2 = processImage(
-                                data2_ptr,
-                                width2,
-                                height2,
-                                job.camera_id2
-                            );
-                            result2.timestamp = job.timestamp;
-
-                            auto detect2_end = std::chrono::high_resolution_clock::now();
-                            auto detect2_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                detect2_end - detect2_start);
-                            
-                            auto total_end = std::chrono::high_resolution_clock::now();
-                            auto total_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                total_end - detect1_start);
-                            {
-                                std::lock_guard<std::mutex> lock(result_mutex_);
-                                latest_results_[job.camera_id1] = result1;
-                                latest_results_[job.camera_id2] = result2;
-                            }
-                            
-                            detections_completed_ += 2;
-                            
-                            static int npu_count = 0;
-                            static double sum_cam1 = 0, sum_cam2 = 0, sum_total = 0;
-                            static std::mutex stats_mutex;
-                            
-                            {
-                                std::lock_guard<std::mutex> lock(stats_mutex);
-                                sum_cam1 += detect1_duration.count();
-                                sum_cam2 += detect2_duration.count();
-                                sum_total += total_duration.count();
-                                
-                                if (++npu_count % 300 == 0) {
-                                    std::cout << "========================================================" << std::endl;
-                                    std::cout << "  NPU Detection Performance (avg 300 frames, parallel)  " << std::endl;
-                                    std::cout << "========================================================" << std::endl;
-                                    printf("  Camera 1 NPU:  %6.2f ms  (%2zu objects)               \n", 
-                                           sum_cam1 / 300.0, result1.detections.size());
-                                    printf("  Camera 2 NPU:  %6.2f ms  (%2zu objects)               \n", 
-                                           sum_cam2 / 300.0, result2.detections.size());
-                                    printf("  Total (serial):%6.2f ms                              \n", 
-                                           sum_total / 300.0);
-                                    std::cout << "========================================================" << std::endl;
-                                    printf("      Note: NPU runs in separate thread (parallel)       \n");
-                                    std::cout << "========================================================" << std::endl;
-                                    
-                                    sum_cam1 = sum_cam2 = sum_total = 0;
-                                }
-                            }
-                        } catch (const std::exception& e) {
-                            std::cerr << "[NPU Thread] Exception: " << e.what() << std::endl;
-                        }
-                    });
-                    
-                    npu_thread.detach();
-                } else {
-                    // ===== CPU serial detection =====
-                    
-                    auto detect1_start = std::chrono::high_resolution_clock::now();
-                    result1 = processImage(data1_ptr, width1, height1, job.camera_id1);
-                    result1.timestamp = job.timestamp;
-                    auto detect1_end = std::chrono::high_resolution_clock::now();
-                    auto detect1_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        detect1_end - detect1_start);
-  
-                    auto detect2_start = std::chrono::high_resolution_clock::now();
-                    result2 = processImage(data2_ptr, width2, height2, job.camera_id2);
-                    result2.timestamp = job.timestamp;
-                    auto detect2_end = std::chrono::high_resolution_clock::now();
-                    auto detect2_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        detect2_end - detect2_start);
-
-                    auto total_end = std::chrono::high_resolution_clock::now();
-                    auto total_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        total_end - total_start);
-                    
-                    {
-                        std::lock_guard<std::mutex> lock(result_mutex_);
-                        latest_results_[job.camera_id1] = result1;
-                        latest_results_[job.camera_id2] = result2;
-                    }
-                    
-                    detections_completed_ += 2;
-                    
-                    static int cpu_count = 0;
-                    static double sum_cam1 = 0, sum_cam2 = 0, sum_total = 0;
-                    static std::mutex stats_mutex;
-                    
-                    {
-                        std::lock_guard<std::mutex> lock(stats_mutex);
-                        sum_cam1 += detect1_duration.count();
-                        sum_cam2 += detect2_duration.count();
-                        sum_total += total_duration.count();
-                        
-                        if (++cpu_count % 300 == 0) {
-                            std::cout << "========================================================" << std::endl;
-                            std::cout << "  CPU Detection Performance (avg 300 frames, serial)    " << std::endl;
-                            std::cout << "========================================================" << std::endl;
-                            printf("  Camera 1 CPU:  %6.2f ms  (%2zu objects)               \n", 
-                                   sum_cam1 / 300.0, result1.detections.size());
-                            printf("  Camera 2 CPU:  %6.2f ms  (%2zu objects)               \n", 
-                                   sum_cam2 / 300.0, result2.detections.size());
-                            printf("  Total (serial):%6.2f ms                              \n", 
-                                   sum_total / 300.0);
-                            std::cout << "========================================================" << std::endl;
-                            printf("      Note: CPU runs serially (avoid TFLite conflict)    \n");
-                            std::cout << "========================================================" << std::endl;
-                            
-                            sum_cam1 = sum_cam2 = sum_total = 0;
-                        }
-                    }
-                }
-                
-            } catch (const std::exception& e) {
-                std::cerr << "[DetectionWorkerDual] Exception: " << e.what() << std::endl;
-                releaseBuffer(job.buffer_index1);
-                releaseBuffer(job.buffer_index2);
             }
+        } catch (const std::exception& e) {
+            std::cerr << "[DetectionWorkerDual] Exception: " << e.what() << std::endl;
         }
+        // The detector uses the ring buffers directly as interpreter inputs.
+        releaseBuffer(job.buffer_index1);
+        releaseBuffer(job.buffer_index2);
     }
     
     std::cout << "[DetectionWorkerDual] Thread stopped" << std::endl;

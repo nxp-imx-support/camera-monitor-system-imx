@@ -149,26 +149,29 @@ source $SDK
 
 ### Build the Project
 
-```bash
-mkdir build && cd build
-```
+Select the target SoC at CMake configure time. Use a separate build directory for each platform:
 
 ```bash
-cmake ..
+# i.MX95 (default if CMS_PLATFORM is omitted)
+mkdir -p build-imx95
+(cd build-imx95 && cmake -DCMS_PLATFORM=imx95 .. && make -j"$(nproc)")
+
+# i.MX952
+mkdir -p build-imx952
+(cd build-imx952 && cmake -DCMS_PLATFORM=imx952 .. && make -j"$(nproc)")
 ```
 
-```bash
-make -j$(nproc)
-```
+CMake copies the selected `_95.tflite` or `_952.tflite` Neutron model from `preview/models/` to the build directory's `models/` folder as `ssdlite_mobilenet_v2_coco_quant_uint8_float32_no_postprocess_neutron.tflite`. The source model files retain their platform suffixes.
+
 ### Deploy and Execute the Binaries
 
-Copy the required binaries to the target i.MX95 or i.MX952 EVK:
+From the build directory for the target EVK, copy the binaries and staged models:
 
 ```bash
 scp libcamera_CMS          root@ip_addr:/root/
 scp preview/libpreview.so  root@ip_addr:/usr/lib/
 scp core/libcamera_app.so  root@ip_addr:/usr/lib/
-scp ../preview/models/*    root@ip_addr:/root/
+scp models/*               root@ip_addr:/root/
 ```
 
 Set up the environment and execute the application:
@@ -208,16 +211,11 @@ This runs with two synchronized cameras using EGL preview.
 
 ### With Object Detection
 
-For NPU-based object detection (`-d 2`), the default model file, `ssdlite_mobilenet_v2_coco_quant_uint8_float32_no_postprocess_neutron.tflite`, is for i.MX95.
+For NPU-based object detection (`-d 2`), deploy the binaries and models from the same platform build directory. No manual model rename is needed.
 
-On i.MX952, after copying the models to the target, run the following in `/root/` to replace the default model with the i.MX952 model under the filename expected by the demo:
+`CMS_NPU_DETECTION_INTERVAL` in the CMakeLists.txt controls how often frames are submitted for NPU detection. The default is `1` (every frame per camera).
 
-```bash
-mv ssdlite_mobilenet_v2_coco_quant_uint8_float32_no_postprocess_neutron_952.tflite \
-   ssdlite_mobilenet_v2_coco_quant_uint8_float32_no_postprocess_neutron.tflite
-```
-
-After this rename, use the same NPU setup and launch commands as on i.MX95.
+Skipped frames still display the latest available detections. CPU detection and preview frame scheduling are unchanged.
 
 ```bash
 # CPU-based detection

@@ -29,6 +29,10 @@ public:
         int width,
         int height);
 
+    bool convertXRGB8888ToNV12_DMABuf(int xrgb_fd, int y_fd, int uv_fd,
+                                     int width, int height, int xrgb_stride_bytes,
+                                     int nv12_stride, uint32_t xrgb_offset);
+
     bool isInitialized() const { return initialized_; }
     size_t getOutputSize() const { return dst_width_ * dst_height_ * 3; }
     

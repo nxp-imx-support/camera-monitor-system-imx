@@ -8,6 +8,8 @@
 #include <iostream>
 #include <cstring>
 #include <chrono>
+#include <string>
+#include <utility>
 #include <vector>
 #include <fcntl.h>
 #include <unistd.h>
@@ -52,7 +54,7 @@ VPUEncoder::~VPUEncoder()
 
 bool VPUEncoder::setup(int width, int height, const std::string& codec, 
                        int bitrate, const std::string& output_file,
-                       EncoderMode mode, InputFormat input_format)
+                       EncoderMode mode, InputFormat input_format, bool require_exact_format)
 {
     if (initialized_) {
         std::cerr << "[VPUEncoder] Already initialized" << std::endl;
@@ -72,7 +74,7 @@ bool VPUEncoder::setup(int width, int height, const std::string& codec,
         return false;
     }
     
-    if (!setupV4L2Format()) {
+    if (!setupV4L2Format(require_exact_format)) {
         std::cerr << "[VPUEncoder] Failed to setup V4L2 format" << std::endl;
         return false;
     }
@@ -111,20 +113,9 @@ bool VPUEncoder::setup(int width, int height, const std::string& codec,
 
 bool VPUEncoder::openV4L2Device()
 {
-    const char* device_paths[] = {
-        "/dev/video0", "/dev/video1", "/dev/video2",
-        "/dev/video3", "/dev/video4", "/dev/video5",
-        "/dev/video6", "/dev/video7", "/dev/video8",
-        "/dev/video9", "/dev/video10", "/dev/video11",
-        "/dev/video12", "/dev/video13", "/dev/video14",
-        "/dev/video15", "/dev/video16", "/dev/video17",
-        "/dev/video18", "/dev/video19", "/dev/video20",
-        "/dev/video21", "/dev/video22", "/dev/video23",
-        nullptr
-    };
-    
-    for (int i = 0; device_paths[i] != nullptr; i++) {
-        v4l2_fd_ = open(device_paths[i], O_RDWR | O_NONBLOCK);
+    for (int i = 0; i <= 100; ++i) {
+        const std::string device_path = "/dev/video" + std::to_string(i);
+        v4l2_fd_ = open(device_path.c_str(), O_RDWR | O_NONBLOCK);
         if (v4l2_fd_ < 0) {
             continue;
         }
@@ -194,7 +185,7 @@ bool VPUEncoder::openV4L2Device()
             continue;
         }
         
-        std::cout << "[VPUEncoder] Found encoder device: " << device_paths[i] << std::endl;
+        std::cout << "[VPUEncoder] Found encoder device: " << device_path << std::endl;
         std::cout << "  Driver: " << cap.driver << std::endl;
         std::cout << "  Card: " << cap.card << std::endl;
         
@@ -224,7 +215,7 @@ void VPUEncoder::neonMemcpy(void* dst, const void* src, size_t size)
     }
 }
 
-bool VPUEncoder::setupV4L2Format()
+bool VPUEncoder::setupV4L2Format(bool require_exact_format)
 {
     // Set OUTPUT format (input to encoder)
     struct v4l2_format fmt_out;
@@ -258,6 +249,25 @@ bool VPUEncoder::setupV4L2Format()
                   << strerror(errno) << std::endl;
         return false;
     }
+
+    const auto &layout = fmt_out.fmt.pix_mp;
+    const bool yuyv = input_format_ == InputFormat::YUYV;
+    const uint32_t expected_format = yuyv ? V4L2_PIX_FMT_YUYV : V4L2_PIX_FMT_NV12M;
+    if (require_exact_format &&
+        (layout.pixelformat != expected_format || layout.num_planes != (yuyv ? 1 : 2) ||
+         layout.width != static_cast<uint32_t>(width_) ||
+         layout.height != static_cast<uint32_t>(height_))) {
+        char fourcc[5]{};
+        memcpy(fourcc, &layout.pixelformat, 4);
+        std::cerr << "[VPUEncoder] Driver returned OUTPUT " << fourcc << " "
+                  << layout.width << "x" << layout.height << ", "
+                  << static_cast<unsigned int>(layout.num_planes) << " planes" << std::endl;
+        return false;
+    }
+    if (layout.pixelformat == V4L2_PIX_FMT_NV12M && layout.num_planes == 2) {
+        nv12_layout_ = {layout.plane_fmt[0].bytesperline, layout.plane_fmt[1].bytesperline,
+                        layout.plane_fmt[0].sizeimage, layout.plane_fmt[1].sizeimage};
+    }
     
     struct v4l2_format fmt_verify;
     memset(&fmt_verify, 0, sizeof(fmt_verify));
@@ -286,9 +296,15 @@ bool VPUEncoder::setupV4L2Format()
     fmt_cap.fmt.pix_mp.num_planes = 1;
     fmt_cap.fmt.pix_mp.plane_fmt[0].sizeimage = width_ * height_;
     fmt_cap.fmt.pix_mp.field = V4L2_FIELD_NONE;
+    const uint32_t expected_codec = fmt_cap.fmt.pix_mp.pixelformat;
     
     if (ioctl(v4l2_fd_, VIDIOC_S_FMT, &fmt_cap) < 0) {
         std::cerr << "[VPUEncoder] Failed to set CAPTURE format: " << strerror(errno) << std::endl;
+        return false;
+    }
+    if (require_exact_format &&
+        (fmt_cap.fmt.pix_mp.pixelformat != expected_codec || fmt_cap.fmt.pix_mp.num_planes != 1)) {
+        std::cerr << "[VPUEncoder] Driver did not accept the requested CAPTURE codec" << std::endl;
         return false;
     }
     
@@ -387,6 +403,7 @@ bool VPUEncoder::allocateBuffers()
                     // Cleanup
                     for (int j = 0; j < p; j++) {
                         munmap(output_buffers_[i].start[j], output_buffers_[i].length[j]);
+                        output_buffers_[i].start[j] = nullptr;
                     }
                     return false;
                 }
@@ -522,6 +539,7 @@ bool VPUEncoder::setupMP4Muxer()
         std::cerr << "[VPUEncoder] Failed to write header: " << errbuf << std::endl;
         return false;
     }
+    mux_header_written_ = true;
     
     return true;
 }
@@ -565,6 +583,8 @@ bool VPUEncoder::startStreaming()
     if (ioctl(v4l2_fd_, VIDIOC_STREAMON, &type) < 0) {
         std::cerr << "[VPUEncoder] Failed to start CAPTURE streaming: " 
                   << strerror(errno) << std::endl;
+        type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+        ioctl(v4l2_fd_, VIDIOC_STREAMOFF, &type);
         return false;
     }
     
@@ -579,8 +599,9 @@ void VPUEncoder::stopStreaming()
     }
     
     enum v4l2_buf_type type;
-    
-    
+    type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    ioctl(v4l2_fd_, VIDIOC_STREAMOFF, &type);
+
     type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     ioctl(v4l2_fd_, VIDIOC_STREAMOFF, &type);
     
@@ -684,7 +705,45 @@ bool VPUEncoder::encodeFromDMABuf(int y_fd, int uv_fd,
     return success;
 }
 
-bool VPUEncoder::encodeFrameV4L2_DMABUF(int y_fd, int uv_fd)
+bool VPUEncoder::encodeOwnedNV12(int y_fd, int uv_fd, std::shared_ptr<const void> owner)
+{
+    if (!initialized_ || mode_ != EncoderMode::DMABUF || input_format_ != InputFormat::NV12M ||
+        !owner || y_fd < 0 || uv_fd < 0 || !nv12_layout_.y_size || !nv12_layout_.uv_size) {
+        std::cerr << "[VPUEncoder] Invalid owned NV12 input" << std::endl;
+        return false;
+    }
+    return encodeFrameV4L2_DMABUF(y_fd, uv_fd, std::move(owner));
+}
+
+int VPUEncoder::dequeueNV12Input()
+{
+    struct v4l2_buffer buf{};
+    struct v4l2_plane planes[2]{};
+    buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    buf.memory = V4L2_MEMORY_DMABUF;
+    buf.m.planes = planes;
+    buf.length = 2;
+    if (ioctl(v4l2_fd_, VIDIOC_DQBUF, &buf) < 0) {
+        if (errno != EAGAIN)
+            std::cerr << "[VPUEncoder] Failed to dequeue OUTPUT buffer: " << strerror(errno) << std::endl;
+        return -1;
+    }
+    if (buf.index >= output_buffers_.size()) {
+        std::cerr << "[VPUEncoder] Invalid OUTPUT buffer index: " << buf.index << std::endl;
+        return -1;
+    }
+    output_buffers_[buf.index].queued = false;
+    output_buffers_[buf.index].owner.reset();
+    return buf.index;
+}
+
+void VPUEncoder::serviceNV12Queues()
+{
+    while (writeH264Output()) {}
+    while (dequeueNV12Input() >= 0) {}
+}
+
+bool VPUEncoder::encodeFrameV4L2_DMABUF(int y_fd, int uv_fd, std::shared_ptr<const void> owner)
 {
     // Find a free OUTPUT buffer
     int buf_index = -1;
@@ -696,28 +755,9 @@ bool VPUEncoder::encodeFrameV4L2_DMABUF(int y_fd, int uv_fd)
     }
     
     if (buf_index < 0) {
-        // Dequeue an OUTPUT buffer
-        struct v4l2_buffer buf;
-        struct v4l2_plane planes[2];
-        
-        memset(&buf, 0, sizeof(buf));
-        memset(planes, 0, sizeof(planes));
-        
-        buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-        buf.memory = V4L2_MEMORY_DMABUF;
-        buf.m.planes = planes;
-        buf.length = 2;
-        
-        if (ioctl(v4l2_fd_, VIDIOC_DQBUF, &buf) < 0) {
-            if (errno != EAGAIN) {
-                std::cerr << "[VPUEncoder] Failed to dequeue OUTPUT buffer: " 
-                          << strerror(errno) << std::endl;
-            }
+        buf_index = dequeueNV12Input();
+        if (buf_index < 0)
             return false;
-        }
-        
-        buf_index = buf.index;
-        output_buffers_[buf_index].queued = false;
     }
     
     // Queue OUTPUT buffer with DMABUF fds
@@ -735,13 +775,13 @@ bool VPUEncoder::encodeFrameV4L2_DMABUF(int y_fd, int uv_fd)
     
     // Y plane
     planes[0].m.fd = y_fd;
-    planes[0].bytesused = width_ * height_;
-    planes[0].length = width_ * height_;
+    planes[0].bytesused = owner ? nv12_layout_.y_size : width_ * height_;
+    planes[0].length = planes[0].bytesused;
     
     // UV plane
     planes[1].m.fd = uv_fd;
-    planes[1].bytesused = width_ * height_ / 2;
-    planes[1].length = width_ * height_ / 2;
+    planes[1].bytesused = owner ? nv12_layout_.uv_size : width_ * height_ / 2;
+    planes[1].length = planes[1].bytesused;
     
     buf.timestamp.tv_sec = frame_count_ / fps_;
     buf.timestamp.tv_usec = (frame_count_ % fps_) * (1000000 / fps_);
@@ -753,6 +793,7 @@ bool VPUEncoder::encodeFrameV4L2_DMABUF(int y_fd, int uv_fd)
     }
     
     output_buffers_[buf_index].queued = true;
+    output_buffers_[buf_index].owner = std::move(owner);
     frame_count_++;
     
     return true;
@@ -861,7 +902,10 @@ bool VPUEncoder::writeMP4Packet(const uint8_t* data, size_t size, bool is_keyfra
 void VPUEncoder::closeMP4Muxer()
 {
     if (format_ctx_) {
-        av_write_trailer(format_ctx_);
+        if (mux_header_written_) {
+            av_write_trailer(format_ctx_);
+            mux_header_written_ = false;
+        }
         
         if (format_ctx_->pb && !(format_ctx_->oformat->flags & AVFMT_NOFILE)) {
             avio_closep(&format_ctx_->pb);
@@ -875,7 +919,7 @@ void VPUEncoder::closeMP4Muxer()
 
 void VPUEncoder::stop()
 {
-    if (!initialized_) {
+    if (!initialized_ && v4l2_fd_ < 0 && !format_ctx_) {
         return;
     }
     
@@ -908,6 +952,8 @@ void VPUEncoder::stop()
         close(v4l2_fd_);
         v4l2_fd_ = -1;
     }
+    output_buffers_.clear();
+    capture_buffers_.clear();
     
     initialized_ = false;
     
